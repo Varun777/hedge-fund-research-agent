@@ -1,35 +1,43 @@
 import os
 import json
+import time
+import smtplib
 import requests
 import feedparser
 import yfinance as yf
-import smtplib
 
+from datetime import datetime, timedelta, timezone
+from email.mime.text import MIMEText
 from rapidfuzz import fuzz, process
 from dotenv import load_dotenv
 from openai import OpenAI
-from email.mime.text import MIMEText
-from datetime import datetime
 
 load_dotenv()
-
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
 NEWS_FEEDS = [
+    "https://www.prnewswire.com/rss/news-releases-list.rss",
+    "https://www.globenewswire.com/RssFeed/subjectcode/1-News",
+    "https://feeds.content.dowjones.io/public/rss/mw_topstories",
     "https://finance.yahoo.com/news/rssindex",
-    "https://www.cnbc.com/id/100003114/device/rss/rss.html",
 ]
 
 NASDAQ_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
 OTHER_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt"
+SEC_COMPANY_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 
 HIGH_SIGNAL_KEYWORDS = [
     "earnings", "guidance", "upgrade", "downgrade", "acquisition",
-    "merger", "buyout", "lawsuit", "ai", "partnership", "surge",
-    "plunge", "beats", "misses", "raises", "cuts", "forecast",
-    "outlook", "tariff", "layoffs", "restructuring", "contract",
-    "market share", "deliveries", "sales", "reported", "results"
+    "merger", "buyout", "lawsuit", "partnership", "surge", "plunge",
+    "beats", "misses", "raises", "cuts", "forecast", "outlook",
+    "tariff", "layoffs", "restructuring", "contract", "market share",
+    "deliveries", "sales", "reported", "results", "form 4", "insider"
 ]
+
+SEC_USER_AGENT = os.getenv(
+    "SEC_USER_AGENT",
+    "Varun Hariharan varunhariharan2010@gmail.com"
+)
 
 
 def normalize_name(name):
@@ -37,7 +45,6 @@ def normalize_name(name):
         return ""
 
     name = name.lower()
-
     remove_words = [
         "inc.", "inc", "corporation", "corp.", "corp", "company", "co.",
         "co", "plc", "ltd.", "ltd", "limited", "class a", "class b",
@@ -55,36 +62,37 @@ def get_news():
     articles = []
 
     for feed_url in NEWS_FEEDS:
-        feed = feedparser.parse(feed_url)
-
-        for entry in feed.entries[:30]:
-            articles.append({
-                "title": entry.get("title", ""),
-                "summary": entry.get("summary", ""),
-                "link": entry.get("link", "")
-            })
+        try:
+            feed = feedparser.parse(feed_url)
+            for entry in feed.entries[:25]:
+                articles.append({
+                    "title": entry.get("title", ""),
+                    "summary": entry.get("summary", ""),
+                    "link": entry.get("link", "")
+                })
+        except Exception as e:
+            print(f"Feed failed: {feed_url} - {e}")
 
     return articles
 
 
 def score_article(article):
-    score = 0
     text = (article["title"] + " " + article["summary"]).lower()
 
     scoring_rules = {
-        "earnings": 5,
-        "reported": 4,
-        "results": 4,
-        "beats": 4,
-        "misses": 4,
-        "guidance": 4,
-        "raises": 3,
-        "cuts": 3,
+        "earnings": 6,
+        "reported": 5,
+        "results": 5,
+        "beats": 5,
+        "misses": 5,
+        "guidance": 5,
+        "raises": 4,
+        "cuts": 4,
         "upgrade": 3,
         "downgrade": 3,
-        "acquisition": 3,
-        "merger": 3,
-        "buyout": 3,
+        "acquisition": 4,
+        "merger": 4,
+        "buyout": 4,
         "surge": 3,
         "plunge": 3,
         "shares jumped": 3,
@@ -96,13 +104,11 @@ def score_article(article):
         "deliveries": 2,
         "sales": 1,
         "ai": 1,
+        "form 4": 4,
+        "insider": 4,
     }
 
-    for keyword, points in scoring_rules.items():
-        if keyword in text:
-            score += points
-
-    return score
+    return sum(points for keyword, points in scoring_rules.items() if keyword in text)
 
 
 def classify_earnings_timing(article):
@@ -110,20 +116,20 @@ def classify_earnings_timing(article):
 
     if any(word in text for word in [
         "reported", "reports", "posted", "beat", "beats",
-        "missed", "misses", "results"
+        "missed", "misses", "results", "q1", "q2", "q3", "q4"
     ]):
-        return "Post-earnings reaction"
+        return "Earnings-linked / reported-results setup"
 
     if any(word in text for word in [
-        "ahead of earnings", "before earnings", "countdown to",
-        "expected to report", "will report"
+        "ahead of earnings", "before earnings", "expected to report",
+        "will report", "earnings call"
     ]):
         return "Pre-earnings setup"
 
     if "earnings" in text:
-        return "Earnings timing unclear"
+        return "Earnings-linked; timing needs verification"
 
-    return "Not earnings-driven"
+    return "Not clearly earnings-driven"
 
 
 def filter_high_signal_news(articles):
@@ -143,7 +149,7 @@ def filter_high_signal_news(articles):
             filtered.append(article)
             seen_titles.add(title_key)
 
-    return sorted(filtered, key=lambda x: x["signal_score"], reverse=True)[:15]
+    return sorted(filtered, key=lambda x: x["signal_score"], reverse=True)[:20]
 
 
 def load_security_master():
@@ -154,14 +160,10 @@ def load_security_master():
 
     for line in nasdaq_text.splitlines()[1:]:
         parts = line.split("|")
-
         if len(parts) < 7 or "File Creation Time" in line:
             continue
 
-        symbol = parts[0]
-        name = parts[1]
-        test_issue = parts[3]
-        etf = parts[6]
+        symbol, name, test_issue, etf = parts[0], parts[1], parts[3], parts[6]
 
         if test_issue == "Y" or etf == "Y":
             continue
@@ -174,14 +176,10 @@ def load_security_master():
 
     for line in other_text.splitlines()[1:]:
         parts = line.split("|")
-
         if len(parts) < 7 or "File Creation Time" in line:
             continue
 
-        symbol = parts[0]
-        name = parts[1]
-        etf = parts[4]
-        test_issue = parts[6]
+        symbol, name, etf, test_issue = parts[0], parts[1], parts[4], parts[6]
 
         if test_issue == "Y" or etf == "Y":
             continue
@@ -195,26 +193,43 @@ def load_security_master():
     return securities
 
 
+def load_sec_ticker_map():
+    headers = {"User-Agent": SEC_USER_AGENT}
+    data = requests.get(SEC_COMPANY_TICKERS_URL, headers=headers, timeout=20).json()
+
+    ticker_map = {}
+
+    for _, item in data.items():
+        ticker = item["ticker"].upper()
+        cik = str(item["cik_str"]).zfill(10)
+        title = item["title"]
+
+        ticker_map[ticker] = {
+            "cik": cik,
+            "title": title
+        }
+
+    return ticker_map
+
+
 def extract_companies_with_llm(news):
     prompt = f"""
-Extract public companies mentioned in the following news.
+Extract public companies explicitly mentioned in the following news.
 
-Return ONLY valid JSON.
+Return ONLY valid JSON. No markdown. No commentary.
 
 Rules:
-- No markdown
-- No commentary
-- Only companies explicitly mentioned
-- Include signal score
-- Include earnings timing
+- Only companies explicitly mentioned.
+- Do not guess.
+- Include signal score and earnings timing from article if available.
+- Do not say something is not earnings-related if earnings/results/call/reported/Q1/Q2/Q3/Q4 are mentioned.
 
 Format:
-
 [
   {{
-    "company_name": "Nvidia",
+    "company_name": "Snowflake",
     "signal_score": 8,
-    "earnings_timing": "Post-earnings reaction"
+    "earnings_timing": "Earnings-linked / reported-results setup"
   }}
 ]
 
@@ -300,17 +315,67 @@ def classify_entry_type(reaction):
 
     if twenty_day > 10:
         return "Momentum continuation"
-
     if five_day < -3 and twenty_day > 5:
         return "Pullback entry"
-
     if twenty_day < -10:
         return "Mean reversion or falling knife"
-
     if abs(one_day) > 5:
         return "Post-news reaction"
-
     return "Neutral"
+
+
+def get_recent_insider_activity(ticker, sec_map, days_back=14):
+    if ticker not in sec_map:
+        return None
+
+    cik = sec_map[ticker]["cik"]
+    headers = {"User-Agent": SEC_USER_AGENT}
+    url = f"https://data.sec.gov/submissions/CIK{cik}.json"
+
+    try:
+        data = requests.get(url, headers=headers, timeout=20).json()
+        recent = data.get("filings", {}).get("recent", {})
+
+        forms = recent.get("form", [])
+        filing_dates = recent.get("filingDate", [])
+        accession_numbers = recent.get("accessionNumber", [])
+
+        cutoff = datetime.now(timezone.utc).date() - timedelta(days=days_back)
+
+        form4_count = 0
+        latest_dates = []
+
+        for form, filing_date, accession in zip(forms, filing_dates, accession_numbers):
+            if form != "4":
+                continue
+
+            try:
+                parsed_date = datetime.strptime(filing_date, "%Y-%m-%d").date()
+            except Exception:
+                continue
+
+            if parsed_date >= cutoff:
+                form4_count += 1
+                latest_dates.append(filing_date)
+
+        if form4_count == 0:
+            return {
+                "form4_count_last_14_days": 0,
+                "insider_signal": "No recent Form 4 activity detected"
+            }
+
+        return {
+            "form4_count_last_14_days": form4_count,
+            "latest_form4_dates": sorted(list(set(latest_dates)), reverse=True)[:5],
+            "insider_signal": "Recent Form 4 activity detected; requires manual review for buy vs sell"
+        }
+
+    except Exception as e:
+        print(f"SEC insider lookup failed for {ticker}: {e}")
+        return {
+            "form4_count_last_14_days": None,
+            "insider_signal": "SEC lookup failed"
+        }
 
 
 def compute_dynamic_signal_score(base_score, market_data):
@@ -319,6 +384,7 @@ def compute_dynamic_signal_score(base_score, market_data):
     market_cap = market_data.get("market_cap") or 0
     avg_volume = market_data.get("average_volume") or 0
     one_day = abs(market_data.get("one_day_return_percent") or 0)
+    form4_count = market_data.get("form4_count_last_14_days") or 0
 
     if market_cap > 1_000_000_000_000:
         score += 4
@@ -339,16 +405,21 @@ def compute_dynamic_signal_score(base_score, market_data):
     elif one_day > 2:
         score += 1
 
+    if form4_count >= 3:
+        score += 3
+    elif form4_count >= 1:
+        score += 1
+
     return score
 
 
-def get_market_data_for_ticker(ticker, signal_score, earnings_timing):
+def get_market_data_for_ticker(ticker, signal_score, earnings_timing, sec_map):
     try:
         stock = yf.Ticker(ticker)
         info = stock.info
         history = stock.history(period="6mo")
-
         reaction = get_market_reaction(history)
+        insider = get_recent_insider_activity(ticker, sec_map)
 
         market_data = {
             "ticker": ticker,
@@ -364,7 +435,8 @@ def get_market_data_for_ticker(ticker, signal_score, earnings_timing):
             "earnings_timing": earnings_timing,
             "signal_score": signal_score,
             "entry_type": classify_entry_type(reaction),
-            **reaction
+            **reaction,
+            **(insider or {})
         }
 
         market_data["dynamic_signal_score"] = compute_dynamic_signal_score(signal_score, market_data)
@@ -380,9 +452,19 @@ def build_prompt(context):
     return f"""
 You are a hedge fund investment committee.
 
+Write a SHORT, crisp morning memo.
+
+Hard length limits:
+- Executive Summary: max 5 bullets.
+- Maximum 3 ideas.
+- Each idea max 8 bullets.
+- No long paragraphs.
+- No fluff.
+- No repeated boilerplate.
+
 This is NOT financial advice.
 
-Only use facts from provided data.
+Use only facts from provided data.
 
 Never invent:
 - historical tendencies
@@ -391,60 +473,55 @@ Never invent:
 - price targets
 - probabilities
 
+Earnings rule:
+- If earnings/results/call/reported/Q1/Q2/Q3/Q4 are mentioned, label as earnings-linked.
+- Do NOT say "not earnings-related" unless there is no earnings signal in news or data.
+- If unsure, say "earnings linkage needs verification."
+
+Insider rule:
+- Form 4 activity is only a signal.
+- Do not assume buy or sell unless transaction detail is available.
+- Say "requires manual review" when direction is unknown.
+
 Every claim must be labeled:
 - Market data fact
 - News-derived fact
 - Inference
 - Hypothesis
 
-Use dynamic_signal_score heavily.
-
-Use entry_type.
-
-Focus on:
-- market expectations
-- mispricing
-- catalysts
-- positioning
-- risk/reward
+Prioritize:
+1. Insider Form 4 activity
+2. Earnings-linked reactions
+3. Major price reaction
+4. Liquidity/tradability
+5. Dynamic signal score
 
 Context:
-
 {context}
 
-FORMAT:
+Format exactly:
 
-# Daily Investment Thesis Memo
+# Daily Investment Memo
 
-## Executive Summary
+## TL;DR
+- 3 to 5 bullets only.
 
-## Investment Ideas
+## Top Ideas
 
-For each idea include:
+### 1. TICKER — Company
+- Setup:
+- Signal:
+- Market reaction:
+- Insider activity:
+- Why it matters:
+- Watch level / invalidation:
+- Next diligence:
+- Verdict:
 
-- ticker
-- dynamic signal score
-- earnings timing
-- entry type
-- market reaction
+Repeat for max 3 ideas.
 
-Then include:
-
-### Market data facts
-### News-derived facts
-### Inferences
-### Hypotheses
-
-Then:
-- Why now
-- Catalyst
-- Entry zone
-- Stop/invalidation
-- Risk/reward
-- Bear case
-- Conviction score
-
-## Portfolio Ranking
+## Skip / Watchlist
+- Keep this section under 5 bullets.
 """
 
 
@@ -452,23 +529,29 @@ def send_email(report):
     print("Preparing to send email...")
 
     sender = os.getenv("EMAIL_FROM")
-    recipient = os.getenv("EMAIL_TO")
+    recipients_raw = os.getenv("EMAIL_TO")
     password = os.getenv("EMAIL_PASSWORD")
 
     print(f"EMAIL_FROM set: {sender is not None}")
-    print(f"EMAIL_TO set: {recipient is not None}")
+    print(f"EMAIL_TO set: {recipients_raw is not None}")
     print(f"EMAIL_PASSWORD set: {password is not None}")
 
-    if not sender or not recipient or not password:
+    if not sender or not recipients_raw or not password:
         print("Missing email environment variables")
         return
 
-    subject = f"Daily Investment Thesis Memo - {datetime.now().strftime('%Y-%m-%d')}"
+    recipients = [
+        email.strip()
+        for email in recipients_raw.split(",")
+        if email.strip()
+    ]
+
+    subject = f"Daily Investment Memo - {datetime.now().strftime('%Y-%m-%d')}"
 
     message = MIMEText(report, "plain")
     message["Subject"] = subject
     message["From"] = sender
-    message["To"] = recipient
+    message["To"] = ", ".join(recipients)
 
     try:
         print("Connecting to Gmail SMTP...")
@@ -476,8 +559,8 @@ def send_email(report):
             print("Logging into Gmail SMTP...")
             server.login(sender, password)
 
-            print("Sending email...")
-            server.sendmail(sender, recipient, message.as_string())
+            print(f"Sending email to {recipients}...")
+            server.sendmail(sender, recipients, message.as_string())
 
         print("Email sent successfully")
 
@@ -495,6 +578,9 @@ def generate_report():
 
     print("Loading security master...")
     securities = load_security_master()
+
+    print("Loading SEC ticker map...")
+    sec_map = load_sec_ticker_map()
 
     print("Extracting companies...")
     companies = extract_companies_with_llm(news)
@@ -519,24 +605,27 @@ def generate_report():
         if validate_ticker(ticker):
             resolved.append({
                 "ticker": ticker,
-                "signal_score": company["signal_score"],
-                "earnings_timing": company["earnings_timing"]
+                "signal_score": company.get("signal_score", 0),
+                "earnings_timing": company.get("earnings_timing", "Unknown")
             })
 
             seen_tickers.add(ticker)
 
-    print("Fetching market data...")
+    print("Fetching market + insider data...")
     market_data = []
 
-    for item in resolved[:10]:
+    for item in resolved[:12]:
         data = get_market_data_for_ticker(
             ticker=item["ticker"],
             signal_score=item["signal_score"],
-            earnings_timing=item["earnings_timing"]
+            earnings_timing=item["earnings_timing"],
+            sec_map=sec_map
         )
 
         if data:
             market_data.append(data)
+
+        time.sleep(0.1)
 
     market_data = sorted(
         market_data,
@@ -545,7 +634,7 @@ def generate_report():
     )
 
     context = {
-        "market_data": market_data
+        "market_data": market_data[:8]
     }
 
     print("Generating memo...")
